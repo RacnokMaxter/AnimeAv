@@ -1,4 +1,4 @@
-﻿const SYNOPSIS_CACHE_PREFIX = "animeav_meta_es_v3:";
+const SYNOPSIS_CACHE_PREFIX = "animeav_meta_es_v3:";
 const META_MEM = new Map();
 const META_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 
@@ -13,7 +13,7 @@ function cleanDescription(raw = "") {
         .replace(/<br\s*\/?>/gi, " ")
         .replace(/<[^>]+>/g, " ")
         .replace(/\(Source:[^)]*\)/gi, "")
-        .replace(/\]*\]/gi, "")
+        .replace(/\[[^\]]*\]/g, "")
         .replace(/\s+/g, " ")
         .trim();
     if (!decoded) return "";
@@ -77,11 +77,13 @@ async function translateToSpanish(text = "") {
         try {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 3200);
-            const res = await fetch(
-                `https://api.mymemory.translated.net/get?q=${encodeURIComponent(part)}&langpair=en|es`,
-                { signal: controller.signal }
-            );
-            clearTimeout(timer);
+            let res;
+            try {
+                res = await fetch(
+                    `https://api.mymemory.translated.net/get?q=${encodeURIComponent(part)}&langpair=en|es`,
+                    { signal: controller.signal }
+                );
+            } finally { clearTimeout(timer); }
             if (res.ok) {
                 const data = await res.json();
                 const tr = cleanDescription(data?.responseData?.translatedText || "");
@@ -259,13 +261,19 @@ export function attachAnimeSynopsisToDetail(title = "", apiBase = "") {
 
     box.textContent = "Cargando sinopsis en español...";
 
-    fetchAnimeMetadata(title).then((meta) => {
-        if (!document.body.contains(box)) return;
-        if (meta.cover) {
-            hydrateDetailPosterIfBroken(container, meta.cover, title, apiBase || window.location.origin);
-        }
-        box.textContent =
-            meta.synopsis ||
-            `Sinopsis no registrada todavía para ${title || "este título"}.`;
-    });
+    fetchAnimeMetadata(title)
+        .then((meta) => {
+            if (!document.body.contains(box)) return;
+            if (meta.cover) {
+                hydrateDetailPosterIfBroken(container, meta.cover, title, apiBase || window.location.origin);
+            }
+            box.textContent =
+                meta.synopsis ||
+                `Sinopsis no registrada todavía para ${title || "este título"}.`;
+        })
+        .catch(() => {
+            if (document.body.contains(box)) {
+                box.textContent = `Sinopsis no disponible por ahora para ${title || "este título"}.`;
+            }
+        });
 }

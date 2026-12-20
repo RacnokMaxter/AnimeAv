@@ -1,6 +1,6 @@
 {
-  "name": "watch-party",
-  "version": "0.1.0",
+  "name": "AnimeAv",
+  "version": "1.0.0",
   "private": true,
   "scripts": {
     "sync": "cap sync android",

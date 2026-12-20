@@ -7,8 +7,23 @@
     <meta name="theme-color" content="#090b10" />
     <link rel="icon" type="image/svg+xml" href="/icons/logo.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/css/styles.css" />
+    <link rel="stylesheet" href="/style.css" />
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+    <script>
+        window.__ANIMEAV_BUILD__ = window.__ANIMEAV_BUILD__ || "1.0.0";
+        window.__ANIMEAV_GITHUB__ = {
+            owner: "RacnokMaxter",
+            repo: "AnimeAv",
+            currentVersion: "1.0.0"
+        };
+        window.__ANIMEAV_ROOM_API__ = "https://animeav-rooms.racnokmaxter.workers.dev";
+        window.__ANIMEAV_ROOM_WS__ = "wss://animeav-rooms.racnokmaxter.workers.dev";
+        if ("serviceWorker" in navigator) {
+            navigator.serviceWorker.getRegistrations().then((regs) => {
+                regs.forEach((reg) => reg.unregister());
+            });
+        }
+    </script>
 </head>
 <body>
     <header class="topbar">
@@ -98,16 +113,6 @@
 
     <div id="loading-state" class="loading-state hidden">Cargando...</div>
     <div id="room-toast" class="room-toast"></div>
-
-    <script>
-    window.__ANIMEAV_GITHUB__ = {
-        owner: "RacnokMaxter",
-        repo: "AnimeAv",
-        currentVersion: "1.0.0"
-    };
-    window.__ANIMEAV_ROOM_API__ = "https://animeav-rooms.racnokmaxter.workers.dev";
-    window.__ANIMEAV_ROOM_WS__ = "wss://animeav-rooms.racnokmaxter.workers.dev";
-    </script>
 
     <script type="module" src="/app.js"></script>
 </body>

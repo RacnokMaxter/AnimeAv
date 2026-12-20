@@ -1,5 +1,12 @@
 import { LIST_STATUSES, getAnimeListStatus, setAnimeListStatus } from "/user_menu.js";
 
+function normalizeEpisodesPayload(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (payload && Array.isArray(payload.episodes)) return payload.episodes;
+    if (payload && Array.isArray(payload.items)) return payload.items;
+    return [];
+}
+
 export class AnimeDetailView {
     constructor({ apiBase, readCache, writeCache, onPlayEpisode, onBackToMenu, onToast }) {
         this.apiBase = apiBase;
@@ -15,6 +22,8 @@ export class AnimeDetailView {
         this.sortDesc = false;
         this.filterText = "";
         this.searchOpen = false;
+        this.renderChunk = 120;
+        this.renderedCount = 0;
 
         this._injectStyles();
         this._ensureContainer();
@@ -37,11 +46,12 @@ export class AnimeDetailView {
             .av-detail-btn, .av-status-select { padding: 9px 14px; border-radius: 10px; border: 1px solid rgba(148,163,184,0.25); background: rgba(30,41,59,0.9); color: #f8fafc; font-size: 13px; font-weight: 600; cursor: pointer; }
             .av-detail-btn.primary { background: #f8fafc; color: #090d16; border-color: #f8fafc; }
             .av-ep-section { margin-top: 28px; }
-            .av-ep-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+            .av-ep-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
             .av-ep-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }
             .av-ep-card { position: relative; border-radius: 12px; overflow: hidden; aspect-ratio: 16 / 9; background: #121826; border: 1px solid rgba(148,163,184,0.16); cursor: pointer; }
             .av-ep-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
             .av-ep-badge { position: absolute; left: 10px; bottom: 10px; padding: 4px 10px; border-radius: 7px; background: rgba(9,13,22,0.88); color: #f8fafc; font-size: 12px; font-weight: 700; }
+            .av-ep-more-wrap { display: flex; justify-content: center; margin-top: 18px; }
             @media (max-width: 780px) { .av-detail-hero { grid-template-columns: 1fr; } .av-detail-poster-box { max-width: 210px; } }
         `;
         document.head.appendChild(style);
@@ -63,26 +73,60 @@ export class AnimeDetailView {
     show() { this.container?.classList.remove("hidden"); }
     hide() { this.container?.classList.add("hidden"); }
 
+    async _fetchAllEpisodes(itemUrl) {
+        const all = [];
+        const seen = new Set();
+        let page = 1;
+        const maxPages = 200;
+
+        while (page <= maxPages) {
+            const endpoint = page === 1
+                ? `${this.apiBase}/api/anime/episodes?provider=animeav1&url=${encodeURIComponent(itemUrl)}&all=1`
+                : `${this.apiBase}/api/anime/episodes?provider=animeav1&url=${encodeURIComponent(itemUrl)}&page=${page}`;
+            const res = await fetch(endpoint);
+            if (!res.ok) break;
+            const raw = await res.json();
+            const batch = normalizeEpisodesPayload(raw);
+            if (!batch.length) break;
+
+            let addedInPage = 0;
+            for (const ep of batch) {
+                const key = String(ep?.url || `${ep?.number ?? ""}-${ep?.title ?? ""}`);
+                if (seen.has(key)) continue;
+                seen.add(key);
+                all.push(ep);
+                addedInPage += 1;
+            }
+
+            const hasMore = Boolean(
+                raw && !Array.isArray(raw) && (raw.has_more || raw.next_page || (raw.total_pages && page < raw.total_pages))
+            );
+            if (!hasMore || addedInPage === 0) break;
+            page += 1;
+        }
+        return all;
+    }
+
     async open(item) {
         this.currentItem = item;
         this.filterText = "";
         this.searchOpen = false;
+        this.renderedCount = 0;
         this.show();
         this._renderShell(item, []);
 
-        const cacheKey = `episodes:${item.url}`;
+        const cacheKey = `episodes_all:${item.url}`;
         let eps = this.readCache(cacheKey) || [];
         if (!eps.length) {
             try {
-                const res = await fetch(`${this.apiBase}/api/anime/episodes?provider=animeav1&url=${encodeURIComponent(item.url)}`);
-                if (res.ok) {
-                    eps = await res.json();
+                eps = await this._fetchAllEpisodes(item.url);
+                if (eps.length) {
                     this.writeCache(cacheKey, eps);
                 }
             } catch (_) {}
         }
         this.episodes = Array.isArray(eps) ? eps : [];
-        this._renderEpisodes();
+        this._renderEpisodes(true);
     }
 
     _renderShell(item, eps) {
@@ -111,13 +155,16 @@ export class AnimeDetailView {
             </div>
             <div class="av-ep-section">
                 <div class="av-ep-header">
-                    <h2 style="margin:0;color:#f8fafc;">Episodios</h2>
+                    <h2 style="margin:0;color:#f8fafc;" id="av-ep-heading">Episodios</h2>
                     <div style="display:flex;gap:8px;">
                         <button type="button" class="av-detail-btn" id="av-ep-search-toggle">🔍</button>
                         <button type="button" class="av-detail-btn" id="av-ep-sort-toggle">⇅</button>
                     </div>
                 </div>
                 <div class="av-ep-grid" id="av-ep-grid"></div>
+                <div class="av-ep-more-wrap hidden" id="av-ep-more-wrap">
+                    <button type="button" class="av-detail-btn" id="av-ep-more-btn">Mostrar más episodios</button>
+                </div>
             </div>
         `;
 
@@ -143,35 +190,49 @@ export class AnimeDetailView {
                 input.placeholder = "Episodio...";
                 input.addEventListener("input", () => {
                     this.filterText = input.value.trim().toLowerCase();
-                    this._renderEpisodes();
+                    this._renderEpisodes(true);
                 });
                 header.appendChild(input);
                 input.focus();
             } else if (!this.searchOpen && input) {
                 input.remove();
                 this.filterText = "";
-                this._renderEpisodes();
+                this._renderEpisodes(true);
             }
         });
         this.container.querySelector("#av-ep-sort-toggle")?.addEventListener("click", () => {
             this.sortDesc = !this.sortDesc;
-            this._renderEpisodes();
+            this._renderEpisodes(true);
+        });
+        this.container.querySelector("#av-ep-more-btn")?.addEventListener("click", () => {
+            this._renderEpisodes(false);
         });
 
         this.episodes = eps;
-        this._renderEpisodes();
+        this._renderEpisodes(true);
     }
 
-    _renderEpisodes() {
+    _renderEpisodes(reset = true) {
         const grid = this.container?.querySelector("#av-ep-grid");
+        const heading = this.container?.querySelector("#av-ep-heading");
+        const moreWrap = this.container?.querySelector("#av-ep-more-wrap");
         if (!grid) return;
+
         let list = this.episodes.slice();
         if (this.sortDesc) list.reverse();
         if (this.filterText) {
             list = list.filter((ep) => `${ep.number || ""} ${ep.title || ""}`.toLowerCase().includes(this.filterText));
         }
+
+        if (heading) {
+            heading.textContent = list.length ? `Episodios (${list.length})` : "Episodios";
+        }
+
         const poster = this.currentItem?.poster?.startsWith("/") ? `${this.apiBase}${this.currentItem.poster}` : this.currentItem?.poster || "";
-        grid.innerHTML = "";
+        if (reset) {
+            grid.innerHTML = "";
+            this.renderedCount = 0;
+        }
 
         if (!list.length) {
             const card = document.createElement("div");
@@ -179,17 +240,25 @@ export class AnimeDetailView {
             card.innerHTML = `${poster ? `<img src="${poster}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : ""}<span class="av-ep-badge">Episodio 1</span>`;
             card.addEventListener("click", () => this.onPlayEpisode?.(this.currentItem, this.currentItem.url, "Episodio 1", this.episodes));
             grid.appendChild(card);
+            moreWrap?.classList.add("hidden");
             return;
         }
 
-        list.forEach((ep, idx) => {
-            const label = ep.title || `Episodio ${ep.number ?? idx + 1}`;
+        const nextEnd = Math.min(list.length, this.renderedCount + this.renderChunk);
+        for (let i = this.renderedCount; i < nextEnd; i += 1) {
+            const ep = list[i];
+            const label = ep.title || `Episodio ${ep.number ?? i + 1}`;
             const card = document.createElement("div");
             card.className = "av-ep-card";
             card.innerHTML = `${poster ? `<img src="${poster}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : ""}<span class="av-ep-badge">${this._esc(label)}</span>`;
             card.addEventListener("click", () => this.onPlayEpisode?.(this.currentItem, ep.url, label, this.episodes));
             grid.appendChild(card);
-        });
+        }
+        this.renderedCount = nextEnd;
+
+        if (moreWrap) {
+            moreWrap.classList.toggle("hidden", this.renderedCount >= list.length);
+        }
     }
 
     _esc(str) {

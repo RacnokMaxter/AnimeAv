@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
+import os
 import re
 import secrets
+import shutil
+import time
+import zipfile
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +19,7 @@ from urllib.parse import quote, urljoin, urlparse
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -27,14 +32,16 @@ except Exception:
         default_registry = None
 
 try:
-    from resolver import resolve_episode_candidates
+    from resolver import resolve_episode_candidates, slug_to_query
 except Exception:
-    from backend.resolver import resolve_episode_candidates
+    from backend.resolver import resolve_episode_candidates, slug_to_query
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT_DIR / "web"
 CACHE_DIR = ROOT_DIR / ".cache" / "animeav"
 ANIMEAV1_BASE = "https://animeav1.com"
+BUILD_ID = os.getenv("APP_BUILD_ID") or str(int(time.time()))
+NO_STORE_PATHS = {"/", "/index.html", "/manifest.webmanifest", "/sw.js"}
 
 EXCLUDED_PATHS = (
     "/catalogo",
@@ -62,9 +69,21 @@ class ExtractRequest(BaseModel):
     provider: str | None = None
 
 
+class ImportListsRequest(BaseModel):
+    platform: str
+    identifier: str
+    session_cookie: str | None = None
+
+
+class ApplyUpdateRequest(BaseModel):
+    zip_url: str
+    version: str | None = None
+
+
 @dataclass
 class RoomState:
     room_id: str
+    view: str = "menu"
     media_url: str = ""
     media_title: str = ""
     media_kind: str = "auto"
@@ -81,7 +100,7 @@ RESOLVE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 RESOLVE_LOCKS: dict[str, asyncio.Lock] = {}
 CACHE_TTL_SECONDS = 3600.0
 
-app = FastAPI(title="AnimeAv API", version="0.14.0")
+app = FastAPI(title="AnimeAv API", version="0.15.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -90,6 +109,24 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def cache_control_middleware(request: Request, call_next):
+    response: Response = await call_next(request)
+    path = request.url.path
+
+    if path in NO_STORE_PATHS:
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        if request.query_params.get("reset_cache") == "1":
+            response.headers["Clear-Site-Data"] = '"cache"'
+    elif path.endswith((".js", ".css", ".svg", ".json", ".webmanifest")):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate, max-age=0"
+        response.headers["X-App-Build"] = BUILD_ID
+
+    return response
 
 
 def _disk_cache_path(key: str) -> Path:
@@ -104,7 +141,7 @@ def _read_disk_cache(key: str, ttl: float = CACHE_TTL_SECONDS) -> Any | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         ts = float(payload.get("ts", 0))
-        if (asyncio.get_running_loop().time() - ts) < ttl:
+        if (time.time() - ts) < ttl:
             return payload.get("data")
     except Exception:
         return None
@@ -115,7 +152,7 @@ def _write_disk_cache(key: str, data: Any) -> None:
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         path = _disk_cache_path(key)
-        payload = {"ts": asyncio.get_running_loop().time(), "data": data}
+        payload = {"ts": time.time(), "data": data}
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
@@ -226,6 +263,61 @@ def _extract_animeav1_items(html: str, base_url: str) -> list[dict[str, str]]:
             break
 
     return items
+
+
+async def _find_animeav1_match(url: str) -> dict[str, str] | None:
+    if default_registry is None:
+        return None
+    av1 = default_registry.get("animeav1")
+    if av1 is None:
+        return None
+    query = slug_to_query(url)
+    if not query:
+        return None
+    try:
+        matches = await asyncio.wait_for(av1.search(query), timeout=6.0)
+        if matches:
+            top = matches[0]
+            poster_raw = getattr(top, "poster", None)
+            poster = (
+                _proxied_url(poster_raw, referer=ANIMEAV1_BASE)
+                if isinstance(poster_raw, str) and poster_raw.strip()
+                else ""
+            )
+            return {
+                "title": str(getattr(top, "title", query) or query),
+                "url": str(getattr(top, "url", "") or ""),
+                "poster": poster,
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _sort_candidates_desu_first(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def key_fn(c: dict[str, Any]) -> tuple[int, int]:
+        srv = str(c.get("server") or "").lower()
+        url = str(c.get("url") or c.get("proxy_url") or "").lower()
+        if "desu" in srv or "desu" in url:
+            prio = 300
+        elif "upnshare" in srv or "upn" in srv or "upnshare" in url:
+            prio = 30
+        else:
+            prio = int(c.get("score", 100))
+        is_stream = 1 if c.get("mode") == "stream" else 0
+        return (prio, is_stream)
+
+    return sorted(candidates, key=key_fn, reverse=True)
+
+
+def _ordered_candidates(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Usa la `chain` del resolver (Desu -> UPNshare -> VOE -> HLS -> resto, streams antes que embeds,
+    sin streams/embeds muertos). Si la chain viene vacía, cae a `candidates` descartando los muertos."""
+    chain = list(result.get("chain") or [])
+    if chain:
+        return chain
+    alive = [c for c in (result.get("candidates") or []) if c.get("alive") is not False]
+    return _sort_candidates_desu_first(alive)
 
 
 @app.get("/api/health")
@@ -346,6 +438,14 @@ async def search_anime(q: str = Query(..., min_length=1), provider: str | None =
     try:
         items = await prov.search(q)
         serialized = [{"provider": i.provider, "title": i.title, "url": i.url, "poster": i.poster} for i in items]
+        if not serialized and prov.name != "animeav1":
+            av1 = default_registry.get("animeav1")
+            if av1 is not None:
+                av1_items = await av1.search(q)
+                serialized = [
+                    {"provider": "animeav1", "title": i.title, "url": i.url, "poster": i.poster}
+                    for i in av1_items
+                ]
         SEARCH_CACHE[key] = (now, serialized)
         _write_disk_cache(disk_key, serialized)
         return JSONResponse(content=serialized)
@@ -354,23 +454,59 @@ async def search_anime(q: str = Query(..., min_length=1), provider: str | None =
 
 
 @app.get("/api/anime/episodes")
-async def get_episodes(url: str = Query(...), provider: str | None = Query(default="animeav1")) -> list[dict[str, Any]]:
+async def get_episodes(
+    url: str = Query(...),
+    provider: str | None = Query(default="animeav1"),
+    page: int = Query(default=1, ge=1),
+    all_pages: int = Query(default=0, alias="all"),
+) -> Any:
     if not _is_valid_http_url(url) or default_registry is None:
         return []
     prov = default_registry.get(provider) if provider else default_registry.by_url(url)
     if prov is None:
         return []
-    disk_key = f"episodes:{prov.name}:{url}"
+    disk_key = f"episodes_v2:{prov.name}:{url}"
     disk_hit = _read_disk_cache(disk_key)
     if disk_hit is not None:
-        return disk_hit
-    try:
-        items = await prov.episodes(url)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Error obteniendo episodios: {exc}") from exc
-    serialized = [{"number": ep.number, "title": ep.title, "url": ep.url} for ep in items]
-    _write_disk_cache(disk_key, serialized)
-    return serialized
+        serialized = disk_hit
+    else:
+        serialized = []
+        try:
+            items = await prov.episodes(url)
+            serialized = [{"number": ep.number, "title": ep.title, "url": ep.url} for ep in items]
+        except Exception:
+            serialized = []
+
+        # Fallback a AnimeAV1 si JKAnime no devuelve episodios o viene truncado (<= 1)
+        if len(serialized) <= 1 and (prov.name == "jkanime" or "jkanime" in url.lower()):
+            av1_match = await _find_animeav1_match(url)
+            av1_prov = default_registry.get("animeav1")
+            if av1_match and av1_match.get("url") and av1_prov is not None:
+                try:
+                    av1_eps = await av1_prov.episodes(av1_match["url"])
+                    av1_serialized = [
+                        {"number": ep.number, "title": ep.title, "url": ep.url, "source": "animeav1"}
+                        for ep in av1_eps
+                    ]
+                    if len(av1_serialized) > len(serialized):
+                        serialized = av1_serialized
+                except Exception:
+                    pass
+
+        if serialized:
+            _write_disk_cache(disk_key, serialized)
+
+    if all_pages or page <= 1:
+        return serialized
+    page_size = 50
+    start = (page - 1) * page_size
+    chunk = serialized[start : start + page_size]
+    return {
+        "episodes": chunk,
+        "page": page,
+        "has_more": (start + page_size) < len(serialized),
+        "total": len(serialized),
+    }
 
 
 @app.post("/api/resolve-best")
@@ -380,7 +516,7 @@ async def resolve_best(payload: ExtractRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="URL inválida.")
 
     cache_key = f"{(payload.provider or 'auto')}:{target}"
-    disk_key = f"resolve:{cache_key}"
+    disk_key = f"resolve_v3:{cache_key}"
     lock = _get_resolve_lock(cache_key)
 
     async with lock:
@@ -398,22 +534,55 @@ async def resolve_best(payload: ExtractRequest) -> dict[str, Any]:
             registry=default_registry,
             explicit_provider=payload.provider,
         )
-        RESOLVE_CACHE[cache_key] = (asyncio.get_running_loop().time(), result)
-        _write_disk_cache(disk_key, result)
+        candidates = _ordered_candidates(result)
+
+        if not candidates and ("jkanime" in target.lower() or (payload.provider or "").lower() == "jkanime"):
+            av1_match = await _find_animeav1_match(target)
+            if av1_match and av1_match.get("url"):
+                alt_result = await resolve_episode_candidates(
+                    target_url=av1_match["url"],
+                    registry=default_registry,
+                    explicit_provider="animeav1",
+                )
+                candidates = _ordered_candidates(alt_result)
+                result["fallback_provider"] = "animeav1"
+                result["fallback_url"] = av1_match["url"]
+
+        result["candidates"] = candidates
+        result["best"] = candidates[0] if candidates else None
+        result["ok"] = bool(candidates)
+
+        # Solo se cachean resoluciones con éxito: un fallo puntual no debe quedarse una hora (ni en disco).
+        if result["ok"]:
+            RESOLVE_CACHE[cache_key] = (asyncio.get_running_loop().time(), result)
+            _write_disk_cache(disk_key, result)
         return result
 
 
 @app.post("/api/extract")
 async def extract_stream(payload: ExtractRequest) -> dict[str, Any]:
     resolved = await resolve_best(payload)
-    best = resolved.get("best") or {}
-    embeds = [c["url"] for c in resolved.get("candidates", []) if c.get("mode") == "embed" and c.get("url")]
+    candidates = list(resolved.get("candidates") or [])
+    best = candidates[0] if candidates else {}
+    embeds = [c["url"] for c in candidates if c.get("mode") == "embed" and c.get("url")]
+    servers = [
+        {
+            "server": c.get("server") or "Servidor",
+            "mode": c.get("mode") or "embed",
+            "url": c.get("url"),
+            "proxy_url": c.get("proxy_url"),
+            "kind": c.get("kind", "embed"),
+        }
+        for c in candidates
+    ]
     return {
         "source_url": payload.url.strip(),
         "stream_url": best.get("proxy_url"),
         "proxy_url": best.get("proxy_url") if best.get("mode") == "stream" else None,
         "kind": best.get("kind", "embed"),
+        "server": best.get("server", "Servidor"),
         "embeds": embeds,
+        "servers": servers,
         "debug": resolved.get("debug"),
     }
 
@@ -477,9 +646,22 @@ async def proxy_media(request: Request, url: str = Query(...), referer: str | No
 @app.post("/api/rooms")
 async def create_room(payload: CreateRoomRequest) -> dict[str, Any]:
     room_id = secrets.token_hex(3).upper()
-    room = RoomState(room_id=room_id, media_url=payload.media_url or "", media_title=payload.media_title or "", media_kind=_detect_media_kind(payload.media_url or ""))
+    room = RoomState(
+        room_id=room_id,
+        view="watch" if payload.media_url else "menu",
+        media_url=payload.media_url or "",
+        media_title=payload.media_title or "",
+        media_kind=_detect_media_kind(payload.media_url or ""),
+    )
     ROOMS[room_id] = room
-    return {"room_id": room.room_id, "media_url": room.media_url, "media_title": room.media_title, "playing": room.playing, "position": room.position}
+    return {
+        "room_id": room.room_id,
+        "view": room.view,
+        "media_url": room.media_url,
+        "media_title": room.media_title,
+        "playing": room.playing,
+        "position": room.position,
+    }
 
 
 @app.get("/api/rooms/{room_id}")
@@ -487,7 +669,16 @@ async def get_room(room_id: str) -> dict[str, Any]:
     room = ROOMS.get(room_id.upper())
     if room is None:
         raise HTTPException(status_code=404, detail="Sala no encontrada.")
-    return {"room_id": room.room_id, "media_url": room.media_url, "media_title": room.media_title, "media_kind": room.media_kind, "playing": room.playing, "position": room.position, "viewers": len(room.clients)}
+    return {
+        "room_id": room.room_id,
+        "view": room.view,
+        "media_url": room.media_url,
+        "media_title": room.media_title,
+        "media_kind": room.media_kind,
+        "playing": room.playing,
+        "position": room.position,
+        "viewers": len(room.clients),
+    }
 
 
 async def _broadcast(room: RoomState, message: dict[str, Any], exclude_id: str | None = None) -> None:
@@ -511,13 +702,67 @@ async def room_ws(websocket: WebSocket, room_id: str, name: str = "Invitado") ->
     await websocket.accept()
     client_id = secrets.token_hex(4)
     room.clients[client_id] = websocket
-    await websocket.send_text(json.dumps({"type": "sync_state", "room_id": code, "media_url": room.media_url, "media_title": room.media_title, "media_kind": room.media_kind, "referer": room.referer, "playing": room.playing, "position": room.position, "viewers": len(room.clients)}))
+    await websocket.send_text(
+        json.dumps(
+            {
+                "type": "sync_state",
+                "room_id": code,
+                "view": room.view,
+                "media_url": room.media_url,
+                "media_title": room.media_title,
+                "media_kind": room.media_kind,
+                "referer": room.referer,
+                "playing": room.playing,
+                "position": room.position,
+                "viewers": len(room.clients),
+            }
+        )
+    )
     await _broadcast(room, {"type": "presence", "name": name, "viewers": len(room.clients)}, exclude_id=client_id)
     try:
         while True:
             msg = json.loads(await websocket.receive_text())
             t = msg.get("type")
-            if t == "play":
+            if t == "request_sync":
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "sync_state",
+                            "room_id": code,
+                            "view": room.view,
+                            "media_url": room.media_url,
+                            "media_title": room.media_title,
+                            "media_kind": room.media_kind,
+                            "referer": room.referer,
+                            "playing": room.playing,
+                            "position": room.position,
+                            "viewers": len(room.clients),
+                        }
+                    )
+                )
+            elif t == "host_pulse":
+                room.view = str(msg.get("view", room.view))
+                if msg.get("media_url"):
+                    room.media_url = str(msg.get("media_url", ""))
+                    room.media_title = str(msg.get("media_title", room.media_title))
+                    room.media_kind = str(msg.get("media_kind", _detect_media_kind(room.media_url)))
+                    room.referer = msg.get("referer") or room.media_url
+                room.playing = bool(msg.get("playing", room.playing))
+                room.position = float(msg.get("position", room.position))
+                await _broadcast(
+                    room,
+                    {
+                        "type": "host_pulse",
+                        "view": room.view,
+                        "media_url": room.media_url,
+                        "media_title": room.media_title,
+                        "referer": room.referer,
+                        "playing": room.playing,
+                        "position": room.position,
+                    },
+                    exclude_id=client_id,
+                )
+            elif t == "play":
                 room.playing = True
                 room.position = float(msg.get("position", room.position))
                 await _broadcast(room, {"type": "play", "position": room.position}, exclude_id=client_id)
@@ -529,6 +774,7 @@ async def room_ws(websocket: WebSocket, room_id: str, name: str = "Invitado") ->
                 room.position = float(msg.get("position", room.position))
                 await _broadcast(room, {"type": "seek", "position": room.position}, exclude_id=client_id)
             elif t == "change_media":
+                room.view = "watch"
                 room.media_url = str(msg.get("media_url", ""))
                 room.media_title = str(msg.get("media_title", ""))
                 room.media_kind = str(msg.get("media_kind", _detect_media_kind(room.media_url)))
@@ -539,6 +785,7 @@ async def room_ws(websocket: WebSocket, room_id: str, name: str = "Invitado") ->
                     room,
                     {
                         "type": "change_media",
+                        "view": room.view,
                         "media_url": room.media_url,
                         "media_title": room.media_title,
                         "media_kind": room.media_kind,
@@ -557,86 +804,6 @@ async def room_ws(websocket: WebSocket, room_id: str, name: str = "Invitado") ->
     finally:
         room.clients.pop(client_id, None)
         await _broadcast(room, {"type": "presence", "name": name, "viewers": len(room.clients)})
-
-
-@app.get("/")
-async def index() -> FileResponse:
-    html_file = WEB_DIR / "index.html"
-    if not html_file.exists():
-        raise HTTPException(status_code=404, detail="web/index.html no encontrado.")
-    return FileResponse(html_file)
-
-
-@app.get("/app.js")
-async def root_app_js() -> FileResponse:
-    for candidate in (WEB_DIR / "app.js", WEB_DIR / "js" / "app.js"):
-        if candidate.exists():
-            return FileResponse(candidate, media_type="application/javascript")
-    raise HTTPException(status_code=404, detail="app.js no encontrado.")
-
-
-@app.get("/player_engine.js")
-async def player_engine_js() -> FileResponse:
-    file = WEB_DIR / "player_engine.js"
-    if not file.exists():
-        raise HTTPException(status_code=404, detail="player_engine.js no encontrado.")
-    return FileResponse(file, media_type="application/javascript")
-
-
-@app.get("/anime_detail.js")
-async def anime_detail_js() -> FileResponse:
-    file = WEB_DIR / "anime_detail.js"
-    if not file.exists():
-        raise HTTPException(status_code=404, detail="anime_detail.js no encontrado.")
-    return FileResponse(file, media_type="application/javascript")
-
-
-@app.get("/user_menu.js")
-async def user_menu_js() -> FileResponse:
-    file = WEB_DIR / "user_menu.js"
-    if not file.exists():
-        raise HTTPException(status_code=404, detail="user_menu.js no encontrado.")
-    return FileResponse(file, media_type="application/javascript")
-
-
-@app.get("/web-module/{module_name}")
-async def web_module_js(module_name: str) -> FileResponse:
-    if "/" in module_name or "\\" in module_name or not module_name.endswith(".js"):
-        raise HTTPException(status_code=400, detail="Módulo JS inválido.")
-    file = (WEB_DIR / module_name).resolve()
-    if file.parent != WEB_DIR.resolve() or not file.exists():
-        raise HTTPException(status_code=404, detail=f"{module_name} no encontrado.")
-    return FileResponse(file, media_type="application/javascript")
-
-
-@app.get("/css/styles.css")
-@app.get("/style.css")
-async def css_styles() -> FileResponse:
-    for candidate in (WEB_DIR / "style.css", WEB_DIR / "css" / "styles.css"):
-        if candidate.exists():
-            return FileResponse(candidate, media_type="text/css")
-    raise HTTPException(status_code=404, detail="Hoja de estilos no encontrada.")
-
-
-@app.get("/icons/logo.svg")
-async def logo_svg() -> Response:
-    svg_file = WEB_DIR / "icons" / "logo.svg"
-    if svg_file.exists():
-        return FileResponse(svg_file, media_type="image/svg+xml")
-    return Response(content='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0f172a"/><path d="M22 18l26 14-26 14z" fill="#38bdf8"/></svg>', media_type="image/svg+xml")
-
-
-@app.get("/manifest.webmanifest")
-async def manifest() -> Response:
-    manifest_file = WEB_DIR / "manifest.webmanifest"
-    if manifest_file.exists():
-        return FileResponse(manifest_file, media_type="application/manifest+json")
-    return JSONResponse(content={"name": "AnimeAv", "short_name": "AnimeAv", "start_url": "/", "display": "standalone", "background_color": "#090b10", "theme_color": "#090b10"}, media_type="application/manifest+json")
-
-class ImportListsRequest(BaseModel):
-    platform: str
-    identifier: str
-    session_cookie: str | None = None
 
 
 @app.post("/api/import-lists")
@@ -731,35 +898,15 @@ async def import_platform_lists(payload: ImportListsRequest) -> JSONResponse:
         )
     return JSONResponse(content={"ok": True, "platform": platform, "items": items})
 
-if WEB_DIR.exists():
-    for sub in ("css", "js", "icons"):
-        sub_dir = WEB_DIR / sub
-        if sub_dir.exists():
-            app.mount(f"/{sub}", StaticFiles(directory=str(sub_dir)), name=f"web_{sub}")
-    app.mount("/web", StaticFiles(directory=str(WEB_DIR)), name="web")
-
-class ApplyUpdateRequest(BaseModel):
-    zip_url: str
-    version: str | None = None
-
-
-@app.get("/gitActu.js")
-async def git_actu_js() -> FileResponse:
-    file = WEB_DIR / "gitActu.js"
-    if not file.exists():
-        raise HTTPException(status_code=404, detail="gitActu.js no encontrado.")
-    return FileResponse(file, media_type="application/javascript")
-
 
 @app.post("/api/update/apply")
 async def apply_update_from_github(payload: ApplyUpdateRequest) -> JSONResponse:
-    import io
-    import shutil
-    import zipfile
-
     zip_url = (payload.zip_url or "").strip()
     parsed = urlparse(zip_url)
-    if parsed.scheme != "https" or parsed.netloc not in {"github.com", "api.github.com", "codeload.github.com"} and not parsed.netloc.endswith(".githubusercontent.com"):
+    if (
+        parsed.scheme != "https"
+        or (parsed.netloc not in {"github.com", "api.github.com", "codeload.github.com"} and not parsed.netloc.endswith(".githubusercontent.com"))
+    ):
         raise HTTPException(status_code=400, detail="URL de actualización no permitida.")
 
     try:
@@ -795,3 +942,145 @@ async def apply_update_from_github(payload: ApplyUpdateRequest) -> JSONResponse:
         shutil.rmtree(stage_dir, ignore_errors=True)
 
     return JSONResponse(content={"ok": True, "version": payload.version or "latest"})
+
+
+@app.get("/", response_class=HTMLResponse)
+@app.get("/index.html", response_class=HTMLResponse)
+async def serve_index() -> HTMLResponse:
+    html_file = WEB_DIR / "index.html"
+    if not html_file.exists():
+        raise HTTPException(status_code=404, detail="web/index.html no encontrado.")
+
+    html = html_file.read_text(encoding="utf-8")
+    html = html.replace('href="/style.css"', f'href="/style.css?v={BUILD_ID}"')
+    html = html.replace('href="/manifest.webmanifest"', f'href="/manifest.webmanifest?v={BUILD_ID}"')
+    html = html.replace('src="/app.js"', f'src="/app.js?v={BUILD_ID}"')
+    html = html.replace(
+        'window.__ANIMEAV_BUILD__ = window.__ANIMEAV_BUILD__ || "1.0.0";',
+        f'window.__ANIMEAV_BUILD__ = "{BUILD_ID}";',
+    )
+    return HTMLResponse(content=html)
+
+
+@app.get("/app.js")
+async def root_app_js() -> FileResponse:
+    for candidate in (WEB_DIR / "app.js", WEB_DIR / "js" / "app.js"):
+        if candidate.exists():
+            return FileResponse(candidate, media_type="application/javascript")
+    raise HTTPException(status_code=404, detail="app.js no encontrado.")
+
+
+@app.get("/player_engine.js")
+async def player_engine_js() -> FileResponse:
+    file = WEB_DIR / "player_engine.js"
+    if not file.exists():
+        raise HTTPException(status_code=404, detail="player_engine.js no encontrado.")
+    return FileResponse(file, media_type="application/javascript")
+
+
+@app.get("/anime_detail.js")
+async def anime_detail_js() -> FileResponse:
+    file = WEB_DIR / "anime_detail.js"
+    if not file.exists():
+        raise HTTPException(status_code=404, detail="anime_detail.js no encontrado.")
+    return FileResponse(file, media_type="application/javascript")
+
+
+@app.get("/user_menu.js")
+async def user_menu_js() -> FileResponse:
+    file = WEB_DIR / "user_menu.js"
+    if not file.exists():
+        raise HTTPException(status_code=404, detail="user_menu.js no encontrado.")
+    return FileResponse(file, media_type="application/javascript")
+
+
+@app.get("/room_session.js")
+async def room_session_js() -> FileResponse:
+    for candidate in (WEB_DIR / "room_session.js", WEB_DIR / "js" / "room_session.js"):
+        if candidate.exists():
+            return FileResponse(candidate, media_type="application/javascript")
+    raise HTTPException(status_code=404, detail="room_session.js no encontrado.")
+
+
+@app.get("/host_sync.js")
+async def host_sync_js() -> FileResponse:
+    for candidate in (WEB_DIR / "host_sync.js", WEB_DIR / "js" / "host_sync.js"):
+        if candidate.exists():
+            return FileResponse(candidate, media_type="application/javascript")
+    raise HTTPException(status_code=404, detail="host_sync.js no encontrado.")
+
+
+@app.get("/gitActu.js")
+async def git_actu_js() -> FileResponse:
+    file = WEB_DIR / "gitActu.js"
+    if not file.exists():
+        raise HTTPException(status_code=404, detail="gitActu.js no encontrado.")
+    return FileResponse(file, media_type="application/javascript")
+
+
+@app.get("/{module_name}.js")
+async def generic_web_js(module_name: str) -> FileResponse:
+    """Sirve cualquier modulo .js de web/ sin tener que registrar una ruta por archivo."""
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+", module_name):
+        raise HTTPException(status_code=404, detail="Modulo JS invalido.")
+    for base in (WEB_DIR, WEB_DIR / "js"):
+        file = base / f"{module_name}.js"
+        if file.is_file():
+            return FileResponse(file, media_type="application/javascript")
+    raise HTTPException(status_code=404, detail=f"{module_name}.js no encontrado.")
+
+
+@app.get("/web-module/{module_name}")
+async def web_module_js(module_name: str) -> FileResponse:
+    if "/" in module_name or "\\" in module_name or not module_name.endswith(".js"):
+        raise HTTPException(status_code=400, detail="Módulo JS inválido.")
+    file = (WEB_DIR / module_name).resolve()
+    if file.parent != WEB_DIR.resolve() or not file.exists():
+        raise HTTPException(status_code=404, detail=f"{module_name} no encontrado.")
+    return FileResponse(file, media_type="application/javascript")
+
+
+@app.get("/css/styles.css")
+@app.get("/style.css")
+async def css_styles() -> FileResponse:
+    for candidate in (WEB_DIR / "style.css", WEB_DIR / "css" / "styles.css"):
+        if candidate.exists():
+            return FileResponse(candidate, media_type="text/css")
+    raise HTTPException(status_code=404, detail="Hoja de estilos no encontrada.")
+
+
+@app.get("/icons/logo.svg")
+async def logo_svg() -> Response:
+    svg_file = WEB_DIR / "icons" / "logo.svg"
+    if svg_file.exists():
+        return FileResponse(svg_file, media_type="image/svg+xml")
+    return Response(
+        content='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0f172a"/><path d="M22 18l26 14-26 14z" fill="#38bdf8"/></svg>',
+        media_type="image/svg+xml",
+    )
+
+
+@app.get("/manifest.webmanifest")
+async def manifest() -> Response:
+    manifest_file = WEB_DIR / "manifest.webmanifest"
+    if manifest_file.exists():
+        return FileResponse(manifest_file, media_type="application/manifest+json")
+    return JSONResponse(
+        content={
+            "name": "AnimeAv",
+            "short_name": "AnimeAv",
+            "start_url": "/",
+            "display": "standalone",
+            "background_color": "#090b10",
+            "theme_color": "#090b10",
+        },
+        media_type="application/manifest+json",
+    )
+
+
+if WEB_DIR.exists():
+    for sub in ("css", "js", "icons"):
+        sub_dir = WEB_DIR / sub
+        if sub_dir.exists():
+            app.mount(f"/{sub}", StaticFiles(directory=str(sub_dir)), name=f"web_{sub}")
+    app.mount("/web", StaticFiles(directory=str(WEB_DIR)), name="web")
