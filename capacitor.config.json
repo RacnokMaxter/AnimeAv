@@ -1,0 +1,9 @@
+{
+  "appId": "com.tuusuario.watchparty",
+  "appName": "Watch Party",
+  "webDir": "web",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  }
+}

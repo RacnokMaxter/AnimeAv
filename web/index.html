@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>AnimeAv</title>
+    <meta name="theme-color" content="#090b10" />
+    <link rel="icon" type="image/svg+xml" href="/icons/logo.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/css/styles.css" />
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+</head>
+<body>
+    <header class="topbar">
+        <a class="logo" href="#" id="logo-home" title="AnimeAv">
+            <img src="/icons/logo.svg" alt="AnimeAv" class="logo-img" />
+            <span class="logo-text">AnimeAv<i>.</i></span>
+        </a>
+
+        <div class="search-wrapper">
+            <form class="search-box" id="search-form" autocomplete="off">
+                <span class="search-icon">⌕</span>
+                <input type="text" id="search-input" placeholder="Buscar en AnimeAV1..." />
+                <button type="submit" id="search-btn" class="search-filters-btn">Buscar</button>
+            </form>
+        </div>
+
+        <div class="topbar-right">
+            <button id="reload-av1-btn" class="btn-outline active" type="button">Recargar</button>
+            <div class="room-wrap">
+                <button id="room-btn" class="room-btn" type="button" title="Sala Watch Party" aria-label="Sala Watch Party">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+                        <circle cx="9" cy="7" r="4"/>
+                        <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+                        <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+                    </svg>
+                </button>
+                <div id="room-panel" class="room-panel hidden">
+                    <div id="room-view-idle">
+                        <h3 class="room-title">Sala AnimeAv</h3>
+                        <button id="room-create" class="btn-primary room-full" type="button">Crear sala</button>
+                        <div class="room-join-row" style="margin-top:10px;">
+                            <input id="room-code-input" class="room-input" type="text" maxlength="8" placeholder="CÓDIGO" />
+                            <button id="room-join" class="btn-outline" type="button">Unirse</button>
+                        </div>
+                    </div>
+                    <div id="room-view-active" class="hidden">
+                        <div class="room-code-box">
+                            <span id="room-code-text" class="room-code"></span>
+                            <button id="room-copy-code" class="room-mini" type="button">Copiar</button>
+                        </div>
+                        <button id="room-leave" class="room-leave" type="button" style="margin-top:10px;">Salir</button>
+                    </div>
+                    <p id="room-error" class="room-error hidden"></p>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <main class="main-content">
+        <div class="section-header between">
+            <div>
+                <h2 id="section-title" class="section-title-lg">Catálogo AnimeAV1</h2>
+                <p id="bridge-status" class="section-subtitle">Conectando...</p>
+            </div>
+            <div class="watch-nav">
+                <button id="page-prev" class="btn-outline" type="button">← Anterior</button>
+                <button id="page-next" class="btn-outline" type="button">Siguiente →</button>
+            </div>
+        </div>
+        <div id="results-grid" class="results-grid"></div>
+        <div id="empty-state" class="empty-state hidden">No se encontraron resultados.</div>
+    </main>
+
+    <section id="watch-view" class="watch-view hidden">
+        <div class="watch-layout">
+            <div class="watch-main">
+                <button id="watch-back" class="btn-outline detail-back" type="button">← Volver</button>
+                <div class="player-box">
+                    <video id="watch-video" controls playsinline></video>
+                    <div id="player-placeholder" class="player-placeholder">
+                        <span>▶</span>
+                        <small>Preparando reproducción...</small>
+                    </div>
+                </div>
+                <div class="watch-info">
+                    <div id="watch-anime-title" class="watch-anime-title"></div>
+                    <h1 id="watch-ep-title" class="watch-ep-title"></h1>
+                </div>
+            </div>
+            <aside id="watch-side" class="watch-side hidden">
+                <div class="watch-side-head"><span>Episodios</span><strong id="side-ep-label">Lista</strong></div>
+                <div id="side-episodes" class="side-episodes"></div>
+            </aside>
+        </div>
+    </section>
+
+    <div id="loading-state" class="loading-state hidden">Cargando...</div>
+    <div id="room-toast" class="room-toast"></div>
+
+    <script>
+      window.__ANIMEAV_GITHUB__ = {
+        owner: "RacnokMaxter",
+        repo: "AnimeAv",
+        currentVersion: "1.0.0"
+    };
+  window.__ANIMEAV_ROOM_API__ = "https://animeav-rooms.TU_SUBDOMINIO.workers.dev";
+  window.__ANIMEAV_ROOM_WS__ = "wss://animeav-rooms.TU_SUBDOMINIO.workers.dev";
+  </script>
+
+    <script type="module" src="/app.js"></script>
+</body>
+</html>
