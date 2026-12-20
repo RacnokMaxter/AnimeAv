@@ -27,6 +27,7 @@ const watchAnimeTitle = $("watch-anime-title");
 const watchEpTitle = $("watch-ep-title");
 const sideEpisodes = $("side-episodes");
 
+const roomBtn = $("room-btn");
 const roomPanel = $("room-panel");
 const roomIdle = $("room-view-idle");
 const roomActive = $("room-view-active");
@@ -47,9 +48,9 @@ bridgeStatus?.remove();
 roomPanel?.classList.add("hidden");
 
 const apiBase = window.location.origin;
-const ROOM_API_BASE = (window.__ANIMEAV_ROOM_API__ || "").trim() || apiBase;
+const ROOM_API_BASE = (window.__ANIMEAV_ROOM_API__ || "").trim().replace(/\/+$/, "") || apiBase;
 const ROOM_WS_BASE =
-    (window.__ANIMEAV_ROOM_WS__ || "").trim() ||
+    (window.__ANIMEAV_ROOM_WS__ || "").trim().replace(/\/+$/, "") ||
     `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}`;
 
 function formatNextUtcReset(resetAtIso) {
@@ -62,6 +63,33 @@ function formatNextUtcReset(resetAtIso) {
     const hrs = Math.floor(diffMs / 3600000);
     const mins = Math.floor((diffMs % 3600000) / 60000);
     return `${hrs}h ${mins}m`;
+}
+
+function extractRoomCode(rawValue) {
+    const clean = String(rawValue || "").trim();
+    if (!clean) return "";
+    try {
+        const parsed = new URL(clean);
+        const queryCode = parsed.searchParams.get("room");
+        if (queryCode) return queryCode.trim().toUpperCase();
+        const parts = parsed.pathname.split("/").filter(Boolean);
+        if (parts.length) return parts[parts.length - 1].trim().toUpperCase();
+    } catch (_) {
+        // No es URL, tratar como código directo
+    }
+    return clean.replace(/^#/, "").trim().toUpperCase();
+}
+
+function setRoomError(msg) {
+    if (!roomError) return;
+    roomError.textContent = msg;
+    roomError.classList.remove("hidden");
+}
+
+function clearRoomError() {
+    if (!roomError) return;
+    roomError.textContent = "";
+    roomError.classList.add("hidden");
 }
 
 const CACHE_PREFIX = "animeav_cache_v2:";
@@ -220,6 +248,40 @@ const userMenu = new UserMenuController({
         }
     },
 });
+
+function injectJoinOptionInUserMenu() {
+    const ensureOption = () => {
+        const dropdown = document.querySelector(".user-menu-dropdown, .user-dropdown, [data-user-menu-dropdown]");
+        if (!dropdown || dropdown.querySelector("#menu-join-room-btn")) return;
+        const createBtn = Array.from(dropdown.querySelectorAll("button, a")).find((el) =>
+            (el.textContent || "").toLowerCase().includes("crear sala")
+        );
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = "menu-join-room-btn";
+        btn.className = createBtn?.className || "menu-item";
+        btn.textContent = "Unirse a sala";
+        btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            userMenu?.closeDropdown();
+            roomPanel?.classList.remove("hidden");
+            roomActive?.classList.add("hidden");
+            roomIdle?.classList.remove("hidden");
+            clearRoomError();
+            roomCodeInput?.focus();
+        });
+        if (createBtn?.parentElement) {
+            createBtn.insertAdjacentElement("afterend", btn);
+        } else {
+            dropdown.appendChild(btn);
+        }
+    };
+
+    const observer = new MutationObserver(ensureOption);
+    observer.observe(document.body, { childList: true, subtree: true });
+    ensureOption();
+}
 
 const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="avGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#38bdf8"/><stop offset="55%" stop-color="#6366f1"/><stop offset="100%" stop-color="#ec4899"/></linearGradient></defs><rect width="512" height="512" rx="118" fill="#0b0f19"/><path d="M196 154l168 102-168 102V154z" fill="url(#avGrad)"/></svg>`;
 const LOGO_DATA_URL = "data:image/svg+xml;utf8," + encodeURIComponent(LOGO_SVG);
@@ -554,11 +616,13 @@ async function openAnimeTitle(item, { broadcast = false, targetEpisodeUrl = "", 
 }
 
 function connectRoom(code, hostFlag, showPanel = false) {
-    roomCode = code.toUpperCase();
+    const cleanCode = extractRoomCode(code);
+    if (!cleanCode) return;
+    roomCode = cleanCode;
     isHost = hostFlag;
     saveSessionState({ roomCode, isHost });
     if (ws) try { ws.close(); } catch (_) {}
-    ws = new WebSocket(`${ROOM_WS_BASE}/ws/${roomCode}?name=AnimeAv`);
+    ws = new WebSocket(`${ROOM_WS_BASE}/ws/${encodeURIComponent(roomCode)}?name=AnimeAv`);
     ws.onmessage = (ev) => {
         try {
             const msg = JSON.parse(ev.data);
@@ -585,8 +649,39 @@ function connectRoom(code, hostFlag, showPanel = false) {
     roomPanel?.classList.toggle("hidden", !showPanel);
     if (roomCodeText) roomCodeText.textContent = roomCode;
     if (roomCodeInput) roomCodeInput.value = roomCode;
-    roomError?.classList.add("hidden");
+    clearRoomError();
 }
+
+async function joinRoomFromInput() {
+    const code = extractRoomCode(roomCodeInput?.value || "");
+    if (!code) {
+        setRoomError("Escribe un código o pega un enlace de sala.");
+        return;
+    }
+    clearRoomError();
+    if (ROOM_API_BASE && ROOM_API_BASE !== apiBase) {
+        try {
+            const res = await fetch(`${ROOM_API_BASE}/api/rooms/${encodeURIComponent(code)}`);
+            if (res.status === 404) {
+                setRoomError("La sala no existe o expiró.");
+                toast("Sala no encontrada");
+                return;
+            }
+        } catch (_) {
+            // Si el endpoint GET no está habilitado o falla de red, intentar conexión WS directa
+        }
+    }
+    connectRoom(code, false, false);
+    toast(`Unido a la sala ${code}`);
+}
+
+roomBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    roomPanel?.classList.toggle("hidden");
+    if (!roomPanel?.classList.contains("hidden") && !roomCode) {
+        roomCodeInput?.focus();
+    }
+});
 
 roomCreate?.addEventListener("click", async () => {
     try {
@@ -602,39 +697,44 @@ roomCreate?.addEventListener("click", async () => {
         if (res.status === 429 || res.status === 503 || data.code === "RATE_LIMIT") {
             const wait = formatNextUtcReset(data.reset_at);
             const msg = `No disponible por el momento. Disponible en aprox. ${wait}`;
-            if (roomError) {
-                roomError.textContent = msg;
-                roomError.classList.remove("hidden");
-            }
+            setRoomError(msg);
             toast(msg);
             return;
         }
         if (data.room_id) {
-            navigator.clipboard?.writeText(data.room_id).catch(() => {});
+            const shareText = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(data.room_id)}`;
+            navigator.clipboard?.writeText(shareText).catch(() => {});
             connectRoom(data.room_id, true, false);
-            toast(`Sala ${data.room_id} creada y copiada`);
+            toast(`Sala ${data.room_id} creada y enlace copiado`);
         }
     } catch (_) {
         const msg = `No disponible por el momento. Disponible en aprox. ${formatNextUtcReset()}`;
-        if (roomError) {
-            roomError.textContent = msg;
-            roomError.classList.remove("hidden");
-        }
+        setRoomError(msg);
         toast(msg);
     }
 });
 
-roomJoin?.addEventListener("click", () => {
-    const code = (roomCodeInput?.value || "").trim().toUpperCase();
-    if (code) connectRoom(code, false, false);
+roomJoin?.addEventListener("click", joinRoomFromInput);
+roomCodeInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+        e.preventDefault();
+        joinRoomFromInput();
+    }
 });
-roomCopy?.addEventListener("click", () => { navigator.clipboard?.writeText(roomCode).catch(() => {}); toast("Código copiado"); });
+
+roomCopy?.addEventListener("click", () => {
+    const shareText = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomCode)}`;
+    navigator.clipboard?.writeText(shareText).catch(() => {});
+    toast("Enlace de sala copiado");
+});
+
 roomLeave?.addEventListener("click", () => {
     if (ws) try { ws.close(); } catch (_) {}
     ws = null; roomCode = ""; isHost = false;
     saveSessionState({ roomCode: "", isHost: false });
     roomActive?.classList.add("hidden");
     roomIdle?.classList.remove("hidden");
+    clearRoomError();
     closeRoomPanel();
 });
 
@@ -679,11 +779,14 @@ window.addEventListener("scroll", () => {
 setupAppBranding();
 injectCarouselStyles();
 setupCarouselControls();
+injectJoinOptionInUserMenu();
 
 (async function boot() {
     const saved = loadSessionState();
+    const urlRoomCode = extractRoomCode(new URLSearchParams(window.location.search).get("room") || "");
     if (!saved) {
         await loadCatalog(1, "", false, 0, false);
+        if (urlRoomCode) connectRoom(urlRoomCode, false, false);
         initGitActu({ onToast: toast });
         return;
     }
@@ -691,7 +794,11 @@ setupCarouselControls();
     hasUsedRightArrow = Boolean(saved.hasUsedRightArrow);
     visibleCount = Number.isInteger(saved.visibleCount) ? saved.visibleCount : BATCH_SIZE;
     syncArrowVisibility();
-    if (saved.roomCode) connectRoom(saved.roomCode, Boolean(saved.isHost), false);
+    if (urlRoomCode) {
+        connectRoom(urlRoomCode, false, false);
+    } else if (saved.roomCode) {
+        connectRoom(saved.roomCode, Boolean(saved.isHost), false);
+    }
     if (saved.view === "detail" && saved.mediaItem?.url) {
         mainView?.classList.add("hidden");
         currentMediaItem = saved.mediaItem;

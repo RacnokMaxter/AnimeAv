@@ -41,7 +41,7 @@
                         <h3 class="room-title">Sala AnimeAv</h3>
                         <button id="room-create" class="btn-primary room-full" type="button">Crear sala</button>
                         <div class="room-join-row" style="margin-top:10px;">
-                            <input id="room-code-input" class="room-input" type="text" maxlength="8" placeholder="CÓDIGO" />
+                            <input id="room-code-input" class="room-input" type="text" maxlength="120" placeholder="CÓDIGO O LINK" />
                             <button id="room-join" class="btn-outline" type="button">Unirse</button>
                         </div>
                     </div>
@@ -100,14 +100,14 @@
     <div id="room-toast" class="room-toast"></div>
 
     <script>
-      window.__ANIMEAV_GITHUB__ = {
+    window.__ANIMEAV_GITHUB__ = {
         owner: "RacnokMaxter",
         repo: "AnimeAv",
         currentVersion: "1.0.0"
     };
-  window.__ANIMEAV_ROOM_API__ = "https://animeav-rooms.TU_SUBDOMINIO.workers.dev";
-  window.__ANIMEAV_ROOM_WS__ = "wss://animeav-rooms.TU_SUBDOMINIO.workers.dev";
-  </script>
+    window.__ANIMEAV_ROOM_API__ = "https://animeav-rooms.racnokmaxter.workers.dev";
+    window.__ANIMEAV_ROOM_WS__ = "wss://animeav-rooms.racnokmaxter.workers.dev";
+    </script>
 
     <script type="module" src="/app.js"></script>
 </body>
