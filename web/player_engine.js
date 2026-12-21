@@ -290,7 +290,7 @@ export class PlayerEngine {
                 // Sin allow-popups / allow-top-navigation: bloquea ventanas emergentes y redirecciones de la página.
                 iframe.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-presentation");
             }
-            iframe.setAttribute("allow", "autoplay; fullscreen; encrypted-media; picture-in-picture; web-share");
+            iframe.setAttribute("allow", "autoplay *; fullscreen *; encrypted-media *; picture-in-picture *; web-share *");
 
             const finish = (ok, keepIframe = false) => {
                 if (done) return;
