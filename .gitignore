@@ -20,3 +20,4 @@ android/capacitor-cordova-android-plugins/
 .idea/
 .vscode/
 .DS_Store
+.cache/
