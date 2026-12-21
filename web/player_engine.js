@@ -143,7 +143,7 @@ export class PlayerEngine {
             } else if (cand.mode === "embed" && cand.url) {
                 // UPNshare abre ventanas emergentes: se prueba primero en sandbox (sin allow-popups ni navegación
                 // del top). Si el servidor se niega a cargar así, se reintenta sin sandbox para no perder la conexión.
-                const popupy = /upn|uns\./i.test(`${cand.server || ""} ${cand.url || ""}`);
+                const popupy = window.__adblockNative !== true && /upn|uns\./i.test(`${cand.server || ""} ${cand.url || ""}`);
                 let result = await this._tryEmbed(cand.url, sid, popupy);
                 if (!result.ok && popupy && sid === this.session) {
                     this.onStatus?.(`${cand.server || "UPNshare"}: reintentando sin bloqueo de ventanas…`, false);

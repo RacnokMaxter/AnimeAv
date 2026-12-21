@@ -1,0 +1,54 @@
+import json
+import os
+from pathlib import Path
+from flask import Flask, jsonify, request
+
+app = Flask(__name__)
+
+DATA_DIR = Path(os.environ.get("ANIMEAV_PA_DATA_DIR", Path(__file__).resolve().parent / "data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _user_file(user_id: str) -> Path:
+    safe_id = "".join(ch for ch in user_id if ch.isalnum() or ch in {"-", "_"})
+    return DATA_DIR / f"user_{safe_id}.json"
+
+
+def _current_user_id() -> str | None:
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    token = auth.removeprefix("Bearer ").strip()
+    # Reemplazar por validación real de sesión/JWT o tabla de tokens
+    return token or None
+
+
+@app.get("/api/v1/health")
+def health():
+    return jsonify({"ok": True, "service": "animeav-user-sync"})
+
+
+@app.get("/api/v1/sync/pull")
+def sync_pull():
+    user_id = _current_user_id()
+    if not user_id:
+        return jsonify({"error": "unauthorized"}), 401
+    path = _user_file(user_id)
+    if not path.exists():
+        return jsonify({"favorites": [], "history": [], "settings": {}, "updated_at": 0})
+    return jsonify(json.loads(path.read_text(encoding="utf-8")))
+
+
+@app.post("/api/v1/sync/push")
+def sync_push():
+    user_id = _current_user_id()
+    if not user_id:
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    path = _user_file(user_id)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return jsonify({"ok": True, "user_id": user_id})
+
+
+# En el archivo WSGI de PythonAnywhere:
+# from server_pa.wsgi_app import app as application

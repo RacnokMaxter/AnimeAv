@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -58,6 +58,22 @@ EXCLUDED_PATHS = (
 )
 
 
+def _read_app_version(fallback: str = "1.1.0") -> str:
+    for candidate in (
+        ROOT_DIR / "version.txt",
+        ROOT_DIR / "_internal" / "version.txt",
+        Path(__file__).resolve().parent / "version.txt",
+    ):
+        if candidate.is_file():
+            val = candidate.read_text(encoding="utf-8-sig").strip().lstrip("vV")
+            if val:
+                return val
+    return fallback
+
+
+APP_VERSION = _read_app_version("1.1.0")
+
+
 class CreateRoomRequest(BaseModel):
     name: str | None = None
     media_url: str | None = None
@@ -100,7 +116,7 @@ RESOLVE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 RESOLVE_LOCKS: dict[str, asyncio.Lock] = {}
 CACHE_TTL_SECONDS = 3600.0
 
-app = FastAPI(title="AnimeAv API", version="0.15.0")
+app = FastAPI(title="AnimeAv API", version=APP_VERSION)
 
 app.add_middleware(
     CORSMiddleware,
@@ -322,7 +338,18 @@ def _ordered_candidates(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return {"ok": True, "app": "AnimeAv", "providers": _provider_names(), "rooms": len(ROOMS)}
+    return {
+        "ok": True,
+        "app": "AnimeAv",
+        "version": APP_VERSION,
+        "providers": _provider_names(),
+        "rooms": len(ROOMS),
+    }
+
+
+@app.get("/api/version")
+async def api_version() -> JSONResponse:
+    return JSONResponse(content={"ok": True, "version": APP_VERSION, "build_id": BUILD_ID})
 
 
 @app.get("/api/bridge/animeav1")
@@ -477,7 +504,6 @@ async def get_episodes(
         except Exception:
             serialized = []
 
-        # Fallback a AnimeAV1 si JKAnime no devuelve episodios o viene truncado (<= 1)
         if len(serialized) <= 1 and (prov.name == "jkanime" or "jkanime" in url.lower()):
             av1_match = await _find_animeav1_match(url)
             av1_prov = default_registry.get("animeav1")
@@ -552,7 +578,6 @@ async def resolve_best(payload: ExtractRequest) -> dict[str, Any]:
         result["best"] = candidates[0] if candidates else None
         result["ok"] = bool(candidates)
 
-        # Solo se cachean resoluciones con éxito: un fallo puntual no debe quedarse una hora (ni en disco).
         if result["ok"]:
             RESOLVE_CACHE[cache_key] = (asyncio.get_running_loop().time(), result)
             _write_disk_cache(disk_key, result)
@@ -932,7 +957,7 @@ async def apply_update_from_github(payload: ApplyUpdateRequest) -> JSONResponse:
             dst = ROOT_DIR / folder
             if src.exists():
                 shutil.copytree(src, dst, dirs_exist_ok=True)
-        for fname in ("iniciar.py", "requirements.txt"):
+        for fname in ("iniciar.py", "requirements.txt", "version.txt"):
             src_file = source_root / fname
             if src_file.exists():
                 shutil.copy2(src_file, ROOT_DIR / fname)
@@ -941,7 +966,7 @@ async def apply_update_from_github(payload: ApplyUpdateRequest) -> JSONResponse:
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
 
-    return JSONResponse(content={"ok": True, "version": payload.version or "latest"})
+    return JSONResponse(content={"ok": True, "version": payload.version or APP_VERSION})
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -955,10 +980,16 @@ async def serve_index() -> HTMLResponse:
     html = html.replace('href="/style.css"', f'href="/style.css?v={BUILD_ID}"')
     html = html.replace('href="/manifest.webmanifest"', f'href="/manifest.webmanifest?v={BUILD_ID}"')
     html = html.replace('src="/app.js"', f'src="/app.js?v={BUILD_ID}"')
-    html = html.replace(
-        'window.__ANIMEAV_BUILD__ = window.__ANIMEAV_BUILD__ || "1.1.0";',
-        f'window.__ANIMEAV_BUILD__ = "{BUILD_ID}";',
+
+    bootstrap = (
+        f'<script>window.__ANIMEAV_BUILD__="{BUILD_ID}";'
+        f'window.__ANIMEAV_GITHUB__=Object.assign({{owner:"RacnokMaxter",repo:"AnimeAv"}},'
+        f'window.__ANIMEAV_GITHUB__||{{}},{{currentVersion:"{APP_VERSION}"}});</script>'
     )
+    if "</head>" in html:
+        html = html.replace("</head>", f"{bootstrap}\n</head>", 1)
+    else:
+        html = f"{bootstrap}\n{html}"
     return HTMLResponse(content=html)
 
 

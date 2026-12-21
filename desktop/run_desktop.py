@@ -1,3 +1,25 @@
+
+class _NullStream:
+    def write(self, data): return len(data) if data else 0
+    def flush(self): pass
+    def isatty(self): return False
+
+def _ensure_streams():
+    import sys
+    if getattr(sys.stdout, "isatty", None) is None:
+        sys.stdout = _NullStream()
+    if getattr(sys.stderr, "isatty", None) is None:
+        sys.stderr = _NullStream()
+
+import os
+import io, sys, traceback
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, 'w', encoding='utf-8') if 'os' in globals() else io.StringIO()
+if sys.stderr is None:
+    sys.stderr = sys.stdout
+from __future__ import annotations
+
+import dataclasses
 import importlib.util
 import os
 import socket
@@ -6,83 +28,168 @@ import threading
 import time
 import traceback
 import urllib.request
+import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
+from types import ModuleType
 
 
 def get_data_dir() -> Path:
     base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-    d = base / "AnimeAv"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    data_dir = base / "AnimeAv"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return data_dir
 
 
-def log_msg(log_path: Path, msg: str) -> None:
-    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
+def log_msg(log_path: Path, message: str) -> None:
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{stamp}] {message}\n"
     try:
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(line)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(line)
     except Exception:
         pass
 
 
 def resolve_app_root() -> Path:
     exe_dir = Path(sys.executable).resolve().parent
+    meipass = Path(getattr(sys, "_MEIPASS", exe_dir))
+    repo_root = Path(__file__).resolve().parent.parent
+
     candidates = [
         exe_dir / "app",
         exe_dir,
         exe_dir / "_internal",
-        Path(getattr(sys, "_MEIPASS", exe_dir)),
-        Path(__file__).resolve().parent.parent,
+        meipass,
+        repo_root,
     ]
-    for c in candidates:
-        if (c / "backend" / "main.py").exists() and (c / "web").exists():
-            return c
-    return Path(getattr(sys, "_MEIPASS", exe_dir))
+    for candidate in candidates:
+        if (candidate / "backend" / "main.py").exists() and (candidate / "web").exists():
+            return candidate
+    return meipass
 
 
-def find_free_port(start: int = 8000) -> int:
-    for port in range(start, start + 50):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+def find_free_port(start_port: int = 8000, attempts: int = 50) -> int:
+    for port in range(start_port, start_port + attempts):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                s.bind(("127.0.0.1", port))
+                sock.bind(("127.0.0.1", port))
                 return port
             except OSError:
                 continue
-    return start
+    return start_port
 
 
-def load_backend_module(backend_main: Path):
+def patch_dataclass_is_type() -> None:
+    orig_is_type = getattr(dataclasses, "_is_type", None)
+    if not callable(orig_is_type) or getattr(orig_is_type, "_animeav_patched", False):
+        return
+
+    def safe_is_type(annotation, globalns, localns, type_params, is_cls, *, _seen=None):
+        try:
+            return orig_is_type(annotation, globalns, localns, type_params, is_cls)
+        except AttributeError:
+            return False
+
+    safe_is_type._animeav_patched = True  # type: ignore[attr-defined]
+    dataclasses._is_type = safe_is_type  # type: ignore[attr-defined]
+
+
+def load_backend_module(backend_main: Path) -> ModuleType:
     pkg_name = "backend"
     mod_name = "backend.main"
+
     if pkg_name not in sys.modules:
         pkg_spec = importlib.util.spec_from_loader(pkg_name, loader=None, is_package=True)
-        pkg_mod = importlib.util.module_from_spec(pkg_spec)
-        pkg_mod.__path__ = [str(backend_main.parent)]
-        sys.modules[pkg_name] = pkg_mod
+        if pkg_spec is not None:
+            pkg_mod = importlib.util.module_from_spec(pkg_spec)
+            pkg_mod.__path__ = [str(backend_main.parent)]
+            sys.modules[pkg_name] = pkg_mod
 
     spec = importlib.util.spec_from_file_location(mod_name, str(backend_main))
-    mod = importlib.util.module_from_spec(spec)
-    mod.__package__ = pkg_name
-    sys.modules[mod_name] = mod
-    assert spec and spec.loader
-    spec.loader.exec_module(mod)
-    return mod
+    if spec is None or spec.loader is None:
+        raise ImportError(f"No se pudo crear spec para {backend_main}")
+
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = pkg_name
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-def run_backend_guarded(mod, port: int, log_path: Path) -> None:
+def run_backend_server(module: ModuleType, port: int, log_path: Path) -> None:
+    _ensure_streams()
     try:
-        if hasattr(mod, "run_server"):
-            log_msg(log_path, f"Ejecutando backend.main.run_server en puerto {port}")
-            mod.run_server()
-        elif hasattr(mod, "app"):
+        if hasattr(module, "run_server") and callable(module.run_server):
+            log_msg(log_path, f"Iniciando backend.main.run_server en puerto {port}")
+            module.run_server()
+            return
+
+        if hasattr(module, "app"):
             import uvicorn
-            log_msg(log_path, f"Ejecutando uvicorn en 127.0.0.1:{port}")
-            uvicorn.run(mod.app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
-        else:
-            log_msg(log_path, "ERROR: backend/main.py no expone run_server ni app")
+
+            log_msg(log_path, f"Iniciando Uvicorn en 127.0.0.1:{port}")
+            uvicorn.run(
+                module.app,
+                host="127.0.0.1",
+                port=port,
+                log_level="warning",
+                access_log=False,
+            , log_config=None)
+            return
+
+        log_msg(log_path, "ERROR: backend/main.py no expone run_server ni app")
     except Exception:
         log_msg(log_path, "BACKEND_CRASH:\n" + traceback.format_exc())
+
+
+def wait_for_backend(url: str, log_path: Path, retries: int = 60) -> bool:
+    for _ in range(retries):
+        try:
+            with urllib.request.urlopen(f"{url}/", timeout=0.5):
+                log_msg(log_path, f"Backend listo en {url}")
+                return True
+        except Exception:
+            time.sleep(0.25)
+    log_msg(log_path, f"TIMEOUT esperando respuesta en {url}")
+    return False
+
+
+class DesktopApi:
+    """Funciones que la pagina puede pedirle al exe. Solo abre enlaces de GitHub (actualizaciones)."""
+
+    def open_external(self, url):
+        try:
+            host = (urlparse(str(url)).hostname or "").lower()
+            if host == "github.com" or host.endswith(".github.com"):
+                webbrowser.open(str(url))
+                return True
+        except Exception:
+            pass
+        return False
+
+
+def open_ui(url: str, log_path: Path) -> None:
+    try:
+        import webview
+
+        # Las ventanas emergentes de los servidores de video (UPNshare, VOE...) se descartan en vez de abrirse
+        # en el navegador. Los enlaces legitimos (GitHub) pasan por DesktopApi.open_external.
+        try:
+            webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
+        except Exception as exc:
+            log_msg(log_path, f"No se pudo ajustar OPEN_EXTERNAL_LINKS_IN_BROWSER ({exc})")
+
+        log_msg(log_path, f"Abriendo ventana nativa pywebview en {url}")
+        webview.create_window(
+            "AnimeAv", url, width=1280, height=800, min_size=(960, 600), js_api=DesktopApi()
+        )
+        webview.start(gui="edgechromium")
+    except Exception as exc:
+        log_msg(log_path, f"Fallback a navegador ({exc})")
+        log_msg(log_path, traceback.format_exc())
+        raise RuntimeError(f"Fallo iniciando pywebview: {exc}") from exc
 
 
 def main() -> None:
@@ -92,47 +199,39 @@ def main() -> None:
 
     log_msg(log_path, f"BOOT app_root={app_root} exe={sys.executable}")
 
-    for p in (app_root, app_root / "backend", app_root / "desktop"):
-        if p.exists() and str(p) not in sys.path:
-            sys.path.insert(0, str(p))
+    for path_item in (app_root, app_root / "backend", app_root / "desktop"):
+        if path_item.exists() and str(path_item) not in sys.path:
+            sys.path.insert(0, str(path_item))
 
     os.environ["ANIMEAV_DATA_DIR"] = str(data_dir)
     os.environ["ANIMEAV_WEB_DIR"] = str(app_root / "web")
 
+    patch_dataclass_is_type()
+
     backend_main = app_root / "backend" / "main.py"
     if not backend_main.exists():
-        raise FileNotFoundError(f"Falta {backend_main}")
+        raise FileNotFoundError(f"No se encontro {backend_main}")
 
-    mod = load_backend_module(backend_main)
+    module = load_backend_module(backend_main)
     port = find_free_port(8000)
+    os.environ["ANIMEAV_PORT"] = str(port)
     url = f"http://127.0.0.1:{port}"
 
-    threading.Thread(target=run_backend_guarded, args=(mod, port, log_path), daemon=True).start()
+    server_thread = threading.Thread(
+        target=run_backend_server,
+        args=(module, port, log_path),
+        daemon=True,
+    )
+    server_thread.start()
 
-    ready = False
-    for _ in range(60):
-        try:
-            with urllib.request.urlopen(f"{url}/", timeout=0.5):
-                ready = True
-                log_msg(log_path, f"Backend listo en {url}")
-                break
-        except Exception:
-            time.sleep(0.25)
-
-    if not ready:
-        log_msg(log_path, f"TIMEOUT esperando {url}")
-
-    import webview
-    log_msg(log_path, f"Abriendo ventana pywebview en {url}")
-    webview.create_window("AnimeAv", url, width=1280, height=800, min_size=(960, 600))
-    webview.start(gui="edgechromium")
+    wait_for_backend(url, log_path)
+    open_ui(url, log_path)
 
 
 if __name__ == "__main__":
-    data_dir = get_data_dir()
-    log_path = data_dir / "startup.log"
+    startup_log = get_data_dir() / "startup.log"
     try:
         main()
     except Exception:
-        log_msg(log_path, "FATAL:\n" + traceback.format_exc())
+        log_msg(startup_log, "FATAL:\n" + traceback.format_exc())
         raise
