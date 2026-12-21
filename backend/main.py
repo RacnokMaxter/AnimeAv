@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -956,7 +956,7 @@ async def serve_index() -> HTMLResponse:
     html = html.replace('href="/manifest.webmanifest"', f'href="/manifest.webmanifest?v={BUILD_ID}"')
     html = html.replace('src="/app.js"', f'src="/app.js?v={BUILD_ID}"')
     html = html.replace(
-        'window.__ANIMEAV_BUILD__ = window.__ANIMEAV_BUILD__ || "1.0.0";',
+        'window.__ANIMEAV_BUILD__ = window.__ANIMEAV_BUILD__ || "1.1.0";',
         f'window.__ANIMEAV_BUILD__ = "{BUILD_ID}";',
     )
     return HTMLResponse(content=html)
